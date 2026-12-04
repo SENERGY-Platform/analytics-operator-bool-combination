@@ -19,8 +19,11 @@ import org.infai.ses.senergy.operators.BaseOperator;
 import org.infai.ses.senergy.operators.Helper;
 import org.infai.ses.senergy.operators.Message;
 
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 public class BoolCombination extends BaseOperator {
@@ -28,6 +31,9 @@ public class BoolCombination extends BaseOperator {
     private final Map<String, String> results = new HashMap<>();
     private final Map<String, Boolean> tiltStates = new HashMap<>();
     private final Map<String, Boolean> windowStates = new HashMap<>();
+    // time of the input the held state of a device came from; absent if unknown
+    private final Map<String, Instant> windowTimes = new HashMap<>();
+    private final Map<String, Instant> tiltTimes = new HashMap<>();
 
     final String windowOpen = "Door/Window Open";
     final String windowClosed = "Door/Window Closed";
@@ -51,36 +57,26 @@ public class BoolCombination extends BaseOperator {
 
         String[] devices = new String[windowEntries.size() + tiltEntries.size()];
         int i = 0;
+        String currentWindow = deviceOfCurrent(message.getFlexInput("windowStatus").getCurrentFilterId());
+        String currentTilt = deviceOfCurrent(message.getFlexInput("tiltStatus").getCurrentFilterId());
+        Instant time = parseTime(message.getInputTime().orElse(null));
         for (Map.Entry<String, Object> entr : windowEntries) {
             String device = getDeviceIdPartOfFilter(entr.getKey());
             devices[i] = device;
-            Object value = entr.getValue();
-            Boolean b = false;
-            if (value instanceof String){
-                b = value.equals(windowClosed);
-            }
-            else if (value instanceof Boolean){
-                b = (Boolean) value;
-            }
-            else if (value instanceof Integer){
-                b = value.equals(23);
-            }
-            windowStates.put(device, b);
             i++;
+            if (Objects.equals(device, currentWindow)) {
+                setTime(windowTimes, device, time);
+            }
+            windowStates.put(device, toWindowState(entr.getValue()));
         }
         for (Map.Entry<String, Object> entr : tiltEntries) {
             String device = getDeviceIdPartOfFilter(entr.getKey());
             devices[i] = device;
-            Object value = entr.getValue();
-            Boolean b = false;
-            if (value instanceof String){
-                b = value.equals("true");
-            }
-            else if (value instanceof Boolean){
-                b = (Boolean) value;
-            }
-            tiltStates.put(device, b);
             i++;
+            if (Objects.equals(device, currentTilt)) {
+                setTime(tiltTimes, device, time);
+            }
+            tiltStates.put(device, toTiltState(entr.getValue()));
         }
 
         if (debug) {
@@ -117,6 +113,93 @@ public class BoolCombination extends BaseOperator {
                     System.out.println("Status: " + status + ", Device: " + device);
                 return;
             }
+        }
+    }
+
+    /**
+     * A correction replaces the held window or tilt state of its device only if it corrects the point that
+     * state was taken from; a deletion of that point removes the state until the device reports again. The
+     * last status sent is not touched and nothing is sent: the next run of the device derives its status
+     * from the corrected state. Corrections of earlier points or of points of unknown time are ignored.
+     */
+    @Override
+    public void correct(Message message) {
+        Instant time = parseTime(message.getInputTime().orElse(null));
+        correctState(message, "windowStatus", windowStates, windowTimes, time, true);
+        correctState(message, "tiltStatus", tiltStates, tiltTimes, time, false);
+    }
+
+    private void correctState(Message message, String input, Map<String, Boolean> states, Map<String, Instant> times,
+                              Instant time, boolean window) {
+        String device = deviceOfCurrent(message.getFlexInput(input).getCurrentFilterId());
+        if (device == null) {
+            return; // the corrected message does not feed this input
+        }
+        String info = " of " + input + " of device " + device + " at " + message.getInputTime().orElse("unknown time");
+        if (time == null || !time.equals(times.get(device))) {
+            System.out.println("Ignoring correction" + info + ": not the point of the held state");
+            return;
+        }
+        if (message.isDeletion()) {
+            states.remove(device);
+            times.remove(device);
+            System.out.println("Removed held state after deletion" + info);
+            return;
+        }
+        try {
+            Object value = message.getFlexInput(input).getValue(Object.class);
+            states.put(device, window ? toWindowState(value) : toTiltState(value));
+            System.out.println("Replaced held state by correction" + info);
+        } catch (org.infai.ses.senergy.exceptions.NoValueException e) {
+            System.out.println("Ignoring correction" + info + ": no value");
+        }
+    }
+
+    private Boolean toWindowState(Object value) {
+        Boolean b = false;
+        if (value instanceof String){
+            b = value.equals(windowClosed);
+        }
+        else if (value instanceof Boolean){
+            b = (Boolean) value;
+        }
+        else if (value instanceof Integer){
+            b = value.equals(23);
+        }
+        return b;
+    }
+
+    private Boolean toTiltState(Object value) {
+        Boolean b = false;
+        if (value instanceof String){
+            b = value.equals("true");
+        }
+        else if (value instanceof Boolean){
+            b = (Boolean) value;
+        }
+        return b;
+    }
+
+    private String deviceOfCurrent(String filterId) {
+        return filterId == null ? null : getDeviceIdPartOfFilter(filterId);
+    }
+
+    private static void setTime(Map<String, Instant> times, String device, Instant time) {
+        if (time != null) {
+            times.put(device, time);
+        } else {
+            times.remove(device);
+        }
+    }
+
+    private static Instant parseTime(String time) {
+        if (time == null) {
+            return null;
+        }
+        try {
+            return Instant.parse(time);
+        } catch (DateTimeParseException e) {
+            return null;
         }
     }
 
